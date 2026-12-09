@@ -14,6 +14,7 @@ import TagsFilter from "@/components/tags/filter";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   useDebouncedTermSearch,
+  useFilterByPendingChanges,
   useFilterByUpdateAvailable,
   useRead,
   useSelectedResources,
@@ -60,6 +61,8 @@ export default function ResourceTable({
 
   const [filterUpdateAvailable, toggleFilterUpdateAvailable] =
     useFilterByUpdateAvailable();
+  const [filterPendingChanges, toggleFilterPendingChanges] =
+    useFilterByPendingChanges();
 
   const tags = useTagsFilter();
   const [templates] = useTemplatesQueryBehavior();
@@ -86,7 +89,13 @@ export default function ResourceTable({
       templates: showTemplateQuery ? templates : undefined,
       specific:
         showAvailableUpdatesQuery && (type === "Stack" || type === "Deployment")
-          ? { update_available: filterUpdateAvailable, ...specific }
+          ? {
+              update_available: filterUpdateAvailable,
+              ...(type === "Stack"
+                ? { pending_changes: filterPendingChanges }
+                : {}),
+              ...specific,
+            }
           : specific,
     }),
     [
@@ -98,6 +107,7 @@ export default function ResourceTable({
       templates,
       showAvailableUpdatesQuery,
       filterUpdateAvailable,
+      filterPendingChanges,
       specific,
     ],
   );
@@ -132,6 +142,7 @@ export default function ResourceTable({
     tags,
     templates,
     filterUpdateAvailable,
+    filterPendingChanges,
     sort.sort_by,
     sort.sort_desc,
   ]);
@@ -174,6 +185,15 @@ export default function ResourceTable({
               fz="sm"
             />
           )}
+        {showAvailableUpdatesQuery && type === "Stack" && (
+          <LabelledSwitch
+            label="Pending Changes"
+            checked={filterPendingChanges}
+            onCheckedChange={toggleFilterPendingChanges}
+            opacity={0.7}
+            fz="sm"
+          />
+        )}
         {showTemplateQuery && <TemplateQuerySelector />}
         {type === "Server" && <ServerShowStats />}
         <ExportToml listQuery={{ type, query }} tags={tags} />

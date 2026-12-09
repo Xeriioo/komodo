@@ -30,6 +30,7 @@ import { ArrowUp } from "lucide-react";
 import ResourceLink from "@/resources/link";
 import HashCompare from "@/components/hash-compare";
 import StackUpdateAvailable from "./update-available";
+import StackPendingChanges from "./pending-changes";
 import ResourceHeader from "../header";
 import RefreshCacheButton from "../refresh-cache";
 import BatchExecutions from "@/resources/batch-executions";
@@ -228,6 +229,7 @@ export const StackComponents: RequiredResourceComponents<
     },
 
     UpdateAvailable: StackUpdateAvailable,
+    PendingChanges: StackPendingChanges,
     Hash: ({ id }) => {
       const fullInfo = useFullStack(id)?.info;
       const info = useStack(id)?.info;

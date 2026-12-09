@@ -1,17 +1,20 @@
+use std::borrow::Cow;
+
 use anyhow::Context;
 use database::encryption::FieldId;
 use database::mungos::mongodb::Collection;
 use formatting::format_serror;
 use indexmap::IndexSet;
 use komodo_client::entities::{
-  Operation, ResourceTarget, ResourceTargetVariant, SwarmOrServer,
+  FileContents, Operation, ResourceTarget, ResourceTargetVariant,
+  SwarmOrServer,
   permission::{PermissionLevel, SpecificPermission},
   repo::Repo,
   resource::Resource,
   stack::{
     PartialStackConfig, Stack, StackConfig, StackConfigDiff,
     StackInfo, StackListItem, StackListItemInfo, StackQuerySpecifics,
-    StackServiceWithUpdate, StackState,
+    StackRemoteFileContents, StackServiceWithUpdate, StackState,
   },
   to_docker_compatible_name,
   update::Update,
@@ -262,6 +265,23 @@ impl super::KomodoResource for Stack {
         (false, None)
       };
 
+    // Down stacks keep their last deployed contents, so only check deployed stacks.
+    let pending_changes =
+      !matches!(state, StackState::Down | StackState::Unknown)
+        && match (
+          &stack.info.deployed_contents,
+          &stack.info.remote_contents,
+        ) {
+          (Some(deployed_contents), Some(remote_contents)) => {
+            contents_changed(
+              &stack.id,
+              deployed_contents,
+              remote_contents,
+            )
+          }
+          _ => false,
+        };
+
     let all = all_resources_cache().load();
     let server_name = all
       .servers
@@ -303,6 +323,7 @@ impl super::KomodoResource for Stack {
         auto_update_all_services: stack
           .config
           .auto_update_all_services,
+        pending_changes,
       },
     }
   }
@@ -567,4 +588,97 @@ async fn validate_config(
     config.linked_repo = Some(repo.id);
   }
   Ok(())
+}
+
+/// Files are matched by path, so the order does not matter.
+/// Info contents stay sealed in `list_items_for_user`, so open sealed values
+/// before comparing.
+fn contents_changed(
+  id: &str,
+  deployed_contents: &[FileContents],
+  remote_contents: &[StackRemoteFileContents],
+) -> bool {
+  deployed_contents.len() != remote_contents.len()
+    || remote_contents.iter().any(|remote| {
+      let Some(deployed) = deployed_contents
+        .iter()
+        .find(|deployed| deployed.path == remote.path)
+      else {
+        return true;
+      };
+      open_content(&deployed.contents, STACK_DEPLOYED_CONTENTS, id)
+        != open_content(&remote.contents, STACK_REMOTE_CONTENTS, id)
+    })
+}
+
+fn open_content<'a>(
+  stored: &'a str,
+  field: FieldId,
+  id: &str,
+) -> Cow<'a, str> {
+  if !database::encryption::is_sealed(stored) {
+    return Cow::Borrowed(stored);
+  }
+  match crate::encryption::open(stored, field, id) {
+    Ok(plaintext) => Cow::Owned(plaintext.to_string()),
+    Err(e) => {
+      warn!(
+        "{} {id} | {} failed to decrypt, left encrypted | {e:#}",
+        field.entity, field.path
+      );
+      Cow::Borrowed(stored)
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::{
+    FileContents, stack::StackRemoteFileContents,
+  };
+
+  use super::contents_changed;
+  use crate::encryption::{
+    self, STACK_DEPLOYED_CONTENTS, STACK_REMOTE_CONTENTS,
+  };
+
+  #[test]
+  fn contents_changed_opens_sealed_info_contents() {
+    encryption::init_test_keys();
+    let id = "6ae1338503ef6499779266f3";
+    let yaml = "services:\n  app:\n    image: caddy:2.11.9-alpine\n";
+    let yaml_changed =
+      "services:\n  app:\n    image: caddy:2.11.10-alpine\n";
+
+    let sealed_deployed =
+      encryption::seal_any(yaml, STACK_DEPLOYED_CONTENTS, id)
+        .unwrap();
+    let sealed_remote_same =
+      encryption::seal_any(yaml, STACK_REMOTE_CONTENTS, id).unwrap();
+    let sealed_remote_diff =
+      encryption::seal_any(yaml_changed, STACK_REMOTE_CONTENTS, id)
+        .unwrap();
+
+    // Sealed values differ as raw strings (different fields & nonces),
+    // yet compare equal once opened.
+    assert_ne!(sealed_deployed, sealed_remote_same);
+
+    let deployed = vec![FileContents {
+      path: String::from("compose.yaml"),
+      contents: sealed_deployed,
+    }];
+    let remote_same = vec![StackRemoteFileContents {
+      path: String::from("compose.yaml"),
+      contents: sealed_remote_same,
+      ..Default::default()
+    }];
+    let remote_diff = vec![StackRemoteFileContents {
+      path: String::from("compose.yaml"),
+      contents: sealed_remote_diff,
+      ..Default::default()
+    }];
+
+    assert!(!contents_changed(id, &deployed, &remote_same));
+    assert!(contents_changed(id, &deployed, &remote_diff));
+  }
 }

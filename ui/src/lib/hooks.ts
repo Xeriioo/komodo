@@ -1188,6 +1188,15 @@ export function useFilterByUpdateAvailable(): [boolean, () => void] {
   return [filter, () => set(!filter)];
 }
 
+const filterByPendingChanges = atomWithHash<boolean>(
+  "filter-pending-changes",
+  false,
+);
+export function useFilterByPendingChanges(): [boolean, () => void] {
+  const [filter, set] = useAtom<boolean>(filterByPendingChanges);
+  return [filter, () => set(!filter)];
+}
+
 /**
  * The user's permission level on `target`, undefined while it loads
  * (and without a target, which asks nothing). For a page which tells
