@@ -1,0 +1,210 @@
+name: Core image
+
+# Builds the Komodo Core image with the pending changes feature and pushes it to GHCR.
+# - push to homelab: build the branch as is, for the upstream tag it is based on.
+# - schedule / manual: if upstream has a newer release, replay the feature commits
+#   on top of it in a homelab-<version> branch and build that.
+# On conflicts or build failures an issue is opened and nothing is pushed.
+
+on:
+  push:
+    branches: [homelab]
+    paths-ignore: ["**.md"]
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if the image already exists
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  packages: write
+  issues: write
+
+concurrency:
+  group: core-image
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/xeriioo/komodo-core
+  UPSTREAM_REPO: moghtech/komodo
+  CARGO_TERM_COLOR: always
+
+jobs:
+  image:
+    if: github.repository == 'Xeriioo/komodo'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: homelab
+          fetch-depth: 0
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve target version
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          git fetch --quiet --tags "https://github.com/$UPSTREAM_REPO.git"
+          base=$(git describe --tags --abbrev=0 --match 'v*' HEAD)
+          latest=$(gh api "repos/$UPSTREAM_REPO/releases/latest" --jq .tag_name)
+          newest=$(printf '%s\n' "$base" "$latest" | sort -V | tail -n 1)
+
+          if [ "$EVENT" = push ]; then
+            tag=$base
+          else
+            tag=$newest
+          fi
+          version=${tag#v}
+          echo "base=$base latest=$latest target=$tag"
+
+          {
+            echo "base=$base"
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "major=${version%%.*}"
+            echo "is_latest=$([ "$tag" = "$newest" ] && echo true || echo false)"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ "$EVENT" != push ] && [ "$FORCE" != true ] \
+            && docker manifest inspect "$IMAGE:$version-pending" > /dev/null 2>&1; then
+            echo "$IMAGE:$version-pending already exists, nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Replay feature commits on the new release
+        id: replay
+        if: steps.target.outputs.skip == 'false' && steps.target.outputs.tag != steps.target.outputs.base
+        env:
+          BASE: ${{ steps.target.outputs.base }}
+          TAG: ${{ steps.target.outputs.tag }}
+          VERSION: ${{ steps.target.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898273+github-actions[bot]@users.noreply.github.com"
+          # Everything on homelab since the base tag, except the CI files.
+          commits=$(git rev-list --reverse --no-merges "$BASE..HEAD" -- . ':(exclude).github')
+          git checkout -b "homelab-$VERSION" "$TAG"
+          for commit in $commits; do
+            if ! git cherry-pick "$commit"; then
+              {
+                echo "Replaying the feature commits from \`$BASE\` onto \`$TAG\` failed."
+                echo
+                echo "Conflicting commit: \`$(git log -1 --format='%h %s' "$commit")\`"
+                echo
+                echo "Conflicting files:"
+                git diff --name-only --diff-filter=U | sed 's/^/- /'
+              } > "$RUNNER_TEMP/issue.md"
+              git cherry-pick --abort
+              exit 1
+            fi
+          done
+          echo "branch=homelab-$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Read Rust toolchain
+        id: toolchain
+        if: steps.target.outputs.skip == 'false'
+        run: |
+          version=$(sed -n 's/^FROM rust:\([0-9.]*\).*/\1/p' bin/core/aio.Dockerfile | head -n 1)
+          echo "version=${version:-stable}" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        if: steps.target.outputs.skip == 'false'
+        with:
+          toolchain: ${{ steps.toolchain.outputs.version }}
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.target.outputs.skip == 'false'
+        with:
+          shared-key: core
+          cache-on-failure: true
+
+      - name: Build binaries
+        if: steps.target.outputs.skip == 'false'
+        env:
+          VERSION: ${{ steps.target.outputs.version }}
+        run: |
+          # Same version as the upstream image, so Core reports the upstream version.
+          sed -i "0,/^version = \"0.0.0\"/s//version = \"$VERSION\"/" Cargo.toml
+          cargo build -p komodo_core -p komodo_cli --release
+          mkdir -p "$RUNNER_TEMP/binaries"
+          cp target/release/core target/release/km "$RUNNER_TEMP/binaries/"
+          strip "$RUNNER_TEMP/binaries/core" "$RUNNER_TEMP/binaries/km"
+          git checkout -- Cargo.toml Cargo.lock
+
+      - name: Image tags
+        id: tags
+        if: steps.target.outputs.skip == 'false'
+        env:
+          VERSION: ${{ steps.target.outputs.version }}
+          MAJOR: ${{ steps.target.outputs.major }}
+          IS_LATEST: ${{ steps.target.outputs.is_latest }}
+        run: |
+          {
+            echo "tags<<EOF"
+            echo "$IMAGE:$VERSION-pending"
+            echo "$IMAGE:sha-$(git rev-parse --short=7 HEAD)"
+            if [ "$IS_LATEST" = true ]; then
+              echo "$IMAGE:$MAJOR-pending"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+        if: steps.target.outputs.skip == 'false'
+
+      - uses: docker/build-push-action@v6
+        if: steps.target.outputs.skip == 'false'
+        with:
+          context: .
+          file: bin/core/single-arch.Dockerfile
+          platforms: linux/amd64
+          build-args: BINARIES_IMAGE=local-binaries
+          build-contexts: local-binaries=${{ runner.temp }}/binaries
+          push: true
+          provenance: false
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.target.outputs.version }}-pending
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=core
+          cache-to: type=gha,scope=core,mode=max
+
+      - name: Push the replayed branch
+        if: steps.replay.outputs.branch != ''
+        continue-on-error: true
+        run: git push --force origin "${{ steps.replay.outputs.branch }}"
+
+      - name: Open an issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.target.outputs.tag }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Core image build failed for ${TAG:-the latest release}"
+          if [ ! -f "$RUNNER_TEMP/issue.md" ]; then
+            echo "The image build failed, nothing was pushed." > "$RUNNER_TEMP/issue.md"
+          fi
+          printf '\nRun: %s\n' "$RUN_URL" >> "$RUNNER_TEMP/issue.md"
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search "in:title \"$title\"" --json number --jq '.[0].number')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/issue.md"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file "$RUNNER_TEMP/issue.md"
+          fi
