@@ -109,6 +109,7 @@ export default function StackTabs({ id }: { id: string }) {
         state,
         info?.services &&
           !info.services.every((service) => !service.update_available),
+        info?.pending_changes,
       )}
     />
   );
